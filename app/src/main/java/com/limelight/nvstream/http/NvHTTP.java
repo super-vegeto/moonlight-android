@@ -1,7 +1,9 @@
 package com.limelight.nvstream.http;
 
+import android.net.http.X509TrustManagerExtensions;
 import android.os.Build;
 
+import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,17 +15,23 @@ import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.KeyManagementException;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.Principal;
 import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.Collection;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.ListIterator;
 import java.util.Stack;
 import java.util.UUID;
@@ -33,11 +41,9 @@ import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
-import javax.net.ssl.SSLSocket;
-import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.SSLSessionContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509KeyManager;
@@ -54,6 +60,7 @@ import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.jni.MoonBridge;
 
 import okhttp3.ConnectionPool;
+import okhttp3.Handshake;
 import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -76,6 +83,7 @@ public class NvHTTP {
     // Print URL and content to logcat on debug builds
     private static boolean verbose = BuildConfig.DEBUG;
 
+    private ComputerDetails.AddressTuple address;
     private HttpUrl baseUrlHttp;
 
     private int httpsPort;
@@ -88,9 +96,26 @@ public class NvHTTP {
     private X509TrustManager trustManager;
     private X509KeyManager keyManager;
     private X509Certificate serverCert;
+    private boolean preferHttps;
 
-    void setServerCert(X509Certificate serverCert) {
+    public void setServerCert(X509Certificate serverCert) {
         this.serverCert = serverCert;
+    }
+
+    public void setPreferHttps(boolean preferHttps) {
+        this.preferHttps = preferHttps;
+    }
+
+    public int getHttpsPort() {
+        return httpsPort;
+    }
+
+    public void setHttpsPort(int httpsPort) {
+        this.httpsPort = httpsPort;
+    }
+
+    public ComputerDetails.AddressTuple getAddress() {
+        return address;
     }
 
     String getUniqueId() {
@@ -99,6 +124,107 @@ public class NvHTTP {
 
     X509Certificate getServerCert() {
         return serverCert;
+    }
+
+    public static boolean verifyCaCertChain(String certChainPem, final String hostAddress) {
+        if (certChainPem == null || certChainPem.isEmpty() || hostAddress == null || hostAddress.isEmpty()) {
+            return false;
+        }
+
+        final X509Certificate[] chain;
+        try {
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            Collection<? extends Certificate> certs = cf.generateCertificates(
+                    new ByteArrayInputStream(certChainPem.getBytes(StandardCharsets.UTF_8)));
+            if (certs == null || certs.isEmpty()) {
+                return false;
+            }
+            chain = new X509Certificate[certs.size()];
+            int i = 0;
+            for (Certificate cert : certs) {
+                if (!(cert instanceof X509Certificate)) {
+                    return false;
+                }
+                chain[i++] = (X509Certificate) cert;
+            }
+        } catch (CertificateException e) {
+            LimeLog.warning("Failed to parse peer certificate chain for " + hostAddress + ": " + e.getMessage());
+            return false;
+        }
+
+        String keyAlgo = chain[0].getPublicKey().getAlgorithm();
+        String authType;
+        if ("EC".equalsIgnoreCase(keyAlgo)) {
+            authType = "ECDHE_ECDSA";
+        }
+        else if ("RSA".equalsIgnoreCase(keyAlgo)) {
+            authType = "ECDHE_RSA";
+        }
+        else {
+            authType = "GENERIC";
+        }
+
+        try {
+            X509TrustManagerExtensions trustManagerExtensions = new X509TrustManagerExtensions(getDefaultTrustManager());
+            trustManagerExtensions.checkServerTrusted(chain, authType, hostAddress);
+        } catch (CertificateException | IllegalArgumentException e) {
+            LimeLog.warning("CA trust verification failed for " + hostAddress + ": " + e.getMessage());
+            return false;
+        }
+
+        SSLSession certSession = new SSLSession() {
+            @Override
+            public byte[] getId() { return new byte[0]; }
+            @Override
+            public SSLSessionContext getSessionContext() { return null; }
+            @Override
+            public long getCreationTime() { return 0; }
+            @Override
+            public long getLastAccessedTime() { return 0; }
+            @Override
+            public void invalidate() {}
+            @Override
+            public boolean isValid() { return true; }
+            @Override
+            public void putValue(String name, Object value) {}
+            @Override
+            public Object getValue(String name) { return null; }
+            @Override
+            public void removeValue(String name) {}
+            @Override
+            public String[] getValueNames() { return new String[0]; }
+            @Override
+            public Certificate[] getPeerCertificates() { return chain.clone(); }
+            @Override
+            public Certificate[] getLocalCertificates() { return null; }
+            @Override
+            public javax.security.cert.X509Certificate[] getPeerCertificateChain() throws SSLPeerUnverifiedException {
+                throw new SSLPeerUnverifiedException("Unsupported");
+            }
+            @Override
+            public Principal getPeerPrincipal() { return chain[0].getSubjectX500Principal(); }
+            @Override
+            public Principal getLocalPrincipal() { return null; }
+            @Override
+            public String getCipherSuite() { return ""; }
+            @Override
+            public String getProtocol() { return ""; }
+            @Override
+            public String getPeerHost() { return hostAddress; }
+            @Override
+            public int getPeerPort() { return -1; }
+            @Override
+            public int getPacketBufferSize() { return 0; }
+            @Override
+            public int getApplicationBufferSize() { return 0; }
+        };
+
+        if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(hostAddress, certSession)) {
+            LimeLog.warning("Hostname verification failed for " + hostAddress);
+            return false;
+        }
+
+        return true;
     }
 
     private static X509TrustManager getDefaultTrustManager() {
@@ -118,6 +244,40 @@ public class NvHTTP {
         }
 
         throw new IllegalStateException("No X509 trust manager found");
+    }
+
+    private static boolean certMatchesPinnedSpki(Certificate peerCert, X509Certificate pinnedCert) {
+        if (!(peerCert instanceof X509Certificate) || pinnedCert == null) {
+            return false;
+        }
+        if (peerCert.equals(pinnedCert)) {
+            return true;
+        }
+
+        PublicKey peerKey = peerCert.getPublicKey();
+        PublicKey pinnedKey = pinnedCert.getPublicKey();
+        if (peerKey == null || pinnedKey == null) {
+            return false;
+        }
+
+        byte[] peerSpki = peerKey.getEncoded();
+        byte[] pinnedSpki = pinnedKey.getEncoded();
+        if (peerSpki == null || pinnedSpki == null || !MessageDigest.isEqual(peerSpki, pinnedSpki)) {
+            return false;
+        }
+
+        // Only allow SPKI fallback when the peer certificate is self-signed by that key
+        X509Certificate peerX509 = (X509Certificate) peerCert;
+        if (!peerX509.getSubjectX500Principal().equals(peerX509.getIssuerX500Principal())) {
+            return false;
+        }
+
+        try {
+            peerX509.verify(peerKey);
+            return true;
+        } catch (GeneralSecurityException e) {
+            return false;
+        }
     }
 
     private void initializeHttpState(final LimelightCryptoProvider cryptoProvider) {
@@ -151,9 +311,9 @@ public class NvHTTP {
                     // if the certificate is not trusted (expected for GFE's self-signed certs).
                     defaultTrustManager.checkServerTrusted(certs, authType);
                 } catch (CertificateException e) {
-                    // Check the server certificate if we've paired to this host
+                    // Check the server certificate/SPKI if we've paired to this host
                     if (certs.length == 1 && NvHTTP.this.serverCert != null) {
-                        if (!certs[0].equals(NvHTTP.this.serverCert)) {
+                        if (!certMatchesPinnedSpki(certs[0], NvHTTP.this.serverCert)) {
                             throw new CertificateException("Certificate mismatch");
                         }
                     }
@@ -170,8 +330,8 @@ public class NvHTTP {
             public boolean verify(String hostname, SSLSession session) {
                 try {
                     Certificate[] certificates = session.getPeerCertificates();
-                    if (certificates.length == 1 && certificates[0].equals(NvHTTP.this.serverCert)) {
-                        // Allow any hostname if it's our pinned cert
+                    if (certificates.length == 1 && certMatchesPinnedSpki(certificates[0], NvHTTP.this.serverCert)) {
+                        // Allow any hostname if it matches our pinned cert or SPKI
                         return true;
                     }
                 } catch (SSLPeerUnverifiedException e) {
@@ -212,11 +372,17 @@ public class NvHTTP {
     }
     
     public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
+        this(address, httpsPort, uniqueId, serverCert, cryptoProvider, false);
+    }
+
+    public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider, boolean preferHttps) throws IOException {
         // Use the same UID for all Moonlight clients so we can quit games
         // started by other Moonlight clients.
         this.uniqueId = "0123456789ABCDEF";
 
+        this.address = address;
         this.serverCert = serverCert;
+        this.preferHttps = preferHttps;
 
         initializeHttpState(cryptoProvider);
 
@@ -322,22 +488,10 @@ public class NvHTTP {
         // like there are extra request headers required to make this stuff work over HTTP.
         //
 
-        // When we have a pinned cert, use HTTPS to fetch serverinfo and fall back on cert mismatch
-        if (serverCert != null) {
+        // When we have a CA-trusted host or a pinned cert, use HTTPS to fetch serverinfo
+        if (preferHttps || serverCert != null) {
             try {
-                try {
-                    resp = openHttpConnectionToString(client, getHttpsUrl(likelyOnline), "serverinfo");
-                } catch (SSLHandshakeException e) {
-                    // Detect if we failed due to a server cert mismatch
-                    if (e.getCause() instanceof CertificateException) {
-                        // Jump to the GfeHttpResponseException exception handler to retry
-                        // over HTTP which will allow us to pair again to update the cert
-                        throw new HostHttpResponseException(401, "Server certificate mismatch");
-                    }
-                    else {
-                        throw e;
-                    }
-                }
+                resp = openHttpConnectionToString(client, getHttpsUrl(likelyOnline), "serverinfo");
 
                 // This will throw an exception if the request came back with a failure status.
                 // We want this because it will throw us into the HTTP case if the client is unpaired.
@@ -345,19 +499,23 @@ public class NvHTTP {
             }
             catch (HostHttpResponseException e) {
                 if (e.getErrorCode() == 401) {
-                    // Cert validation error - fall back to HTTP
+                    // Client is not paired (TLS succeeded, HTTP returned 401), fallback to HTTP
                     return openHttpConnectionToString(client, baseUrlHttp, "serverinfo");
                 }
 
-                // If it's not a cert validation error, throw it
+                // If it's not an auth error, throw it
                 throw e;
             }
 
             return resp;
         }
         else {
-            // No pinned cert, so use HTTP
-            return openHttpConnectionToString(client, baseUrlHttp, "serverinfo");
+            // No pinned cert and not CA-trusted, so use HTTP
+            resp = openHttpConnectionToString(client, baseUrlHttp, "serverinfo");
+            if (httpsPort == 0) {
+                httpsPort = getHttpsPort(resp);
+            }
+            return resp;
         }
     }
 
@@ -377,10 +535,12 @@ public class NvHTTP {
             details.name = "UNKNOWN";
         }
 
-        // UUID is mandatory to determine which machine is responding
-        details.uuid = getXmlString(serverInfo, "uniqueid", true);
+        // Legacy uniqueid is only used for migrating pre-existing hosts
+        details.legacyUniqueId = getXmlString(serverInfo, "uniqueid", false);
 
         details.httpsPort = getHttpsPort(serverInfo);
+        this.httpsPort = details.httpsPort;
+        details.serverCert = this.serverCert;
 
         details.macAddress = getXmlString(serverInfo, "mac", false);
 
@@ -457,6 +617,21 @@ public class NvHTTP {
         ResponseBody body = response.body();
         
         if (response.isSuccessful()) {
+            // If a self-signed server renewed its certificate using the same keypair,
+            // update serverCert so callers (such as ComputerManagerService) persist the new cert.
+            if (this.serverCert != null && completeUrl.isHttps()) {
+                Handshake handshake = response.handshake();
+                if (handshake != null) {
+                    List<Certificate> peerCerts = handshake.peerCertificates();
+                    if (peerCerts.size() == 1 && peerCerts.get(0) instanceof X509Certificate) {
+                        X509Certificate peerCert = (X509Certificate) peerCerts.get(0);
+                        if (!peerCert.equals(this.serverCert) && certMatchesPinnedSpki(peerCert, this.serverCert)) {
+                            LimeLog.info("Updating pinned server certificate after same-key renewal for " + address);
+                            this.serverCert = peerCert;
+                        }
+                    }
+                }
+            }
             return body;
         }
         
